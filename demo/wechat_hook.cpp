@@ -15,22 +15,21 @@
 //=============================================================================
 // HOOK CONFIGURATION
 //=============================================================================
+#define WECHAT_OFFSET 0x5caeceb
+
 // movabs rax, imm64 (10 bytes) + jmp rax (2 bytes) = 12 bytes
 #define JMP_STUB_SIZE 12
 
 // Hook offset into WeChat binary - target instruction address (relative to base)
-// Target location analysis:
-//   71df9f: 41 8b 06                mov (%r14),%eax         ; 3 bytes
-//   71dfa2: c7 44 24 30 06 00 00 00 movl $0x6,0x30(%rsp)    ; 8 bytes
-//   71dfaa: 89 44 24 20             mov %eax,0x20(%rsp)     ; 4 bytes
+// Target location analysis for current version:
+//    b202ceb: 85 ed                test   %ebp,%ebp        ; 2 bytes
+//    b202ced: 0f 9f c3             setg   %bl              ; 3 bytes
+//    b202cf0: 48 8d 7c 24 10       lea    0x10(%rsp),%rdi  ; 5 bytes
+//    b202cf5: e8 e6 f7 ff ff       call   55555b2024e0     ; 5 bytes
 // Total: 15 bytes of instructions to relocate
-#define WECHAT_OFFSET 0x71df9f
-
 // Size of original instructions to relocate to trampoline
 // Must be >= 12 (hook size) and end on instruction boundary
-// Hook injection requires: 10 bytes (movabs) + 2 bytes (jmp) = 12 bytes
-// Instruction boundaries: 3, 11 (3+8), 15 (3+8+4),
-// Therefore we must relocate 15 bytes to preserve complete instructions
+// We must relocate this bytes to preserve complete instructions
 #define WECHAT_HOOK_BYTES 15
 
 //=============================================================================
@@ -43,7 +42,7 @@ void __attribute__((constructor)) wechat_hook_init(void) {
 
     Find the base address of the wechat binary and libX.so
     Find 2nd NOP sleds (32 consecutive 0x90 bytes) in libX.so to use as trampoline
-    Hook the instruction at WECHAT_OFFSET (0x9b0a7a) by:
+    Hook the instruction at WECHAT_OFFSET by:
         Relocating the instructions to the second NOP sled (trampoline)
         Replacing the original instructions with a jump to the first NOP sled
         The first NOP sled fall-throuh to the hook function
@@ -51,30 +50,27 @@ void __attribute__((constructor)) wechat_hook_init(void) {
 
   Execution Flow Diagram:
 
-   WeChat code at 0x71df9f
-         |
-         v (patched to jump)
+    WeChat code at WECHAT_OFFSET
+          |
+          v (patched to jump)
     first_nop_cmd_addr (16 NOPs)
-         |
-         v
-    push r14, push r15 (save original values)
-    mov rbp->r14, mov rdi->r15 (for hook analysis)
-         |
-         v
+          |
+          v
+    Save all registers (pushfq, push rax-r15)
+          |
+          v
     wechat_hook_run() -> wechat_hook_core()
-         |
-         v
-    pop r15, pop r14 (restore original values)
-         |
-         v
+          |
+          v
+    Restore all registers (pop r15-rax, popfq)
+          |
+          v
     second_nop_cmd_addr (TRAMPOLINE):
-      - Execute: mov (%r14),%eax      (uses correct r14!)
-      - Execute: movl $0x6,0x30(%rsp)
-      - Execute: mov %eax,0x20(%rsp)
-      - Jump back to 0x71df9f + 15 = 0x71dfae
-         |
-         v
-    Continue WeChat execution at 0x71dfae
+      - Execute: test %ebp,%ebp; setg %bl; lea 0x10(%rsp),%rdi; call ...
+      - Jump back to WECHAT_OFFSET + 15
+          |
+          v
+    Continue WeChat execution
 
    */
 
@@ -142,22 +138,18 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     //---------------------------------------------------------------------
     // Step 3: Make memory regions writable for patching
     //---------------------------------------------------------------------
-    if (mprotect((void *)(wechat_baseaddr), 0x1000000, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
+    if (mprotect((void *)(wechat_baseaddr & ~0xFFF), 0x1000000, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect wechat (RWX) failed";
     }
 
-    if (mprotect((void *)(libx_baseaddr), 0x10000, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
+    if (mprotect((void *)(libx_baseaddr & ~0xFFF), 0x10000, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect libx (RWX) failed";
     }
 
     //---------------------------------------------------------------------
     // Step 4: Build the TRAMPOLINE at second_nop_cmd_addr
-    // Layout:
-    //   [0-14]  : Displaced original instructions (15 bytes)
-    //   [15-24] : movabs $return_addr, %rax (10 bytes)
-    //   [25-26] : jmp *%rax (2 bytes)
     //---------------------------------------------------------------------
 
     // Copy 15 bytes of original instructions to trampoline
@@ -169,18 +161,13 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     // Machine code: 48 b8 <8-byte immediate>
     // Return address is right after the relocated instructions in WeChat
     unsigned char movabs_wechat_buffer[10];
-    memset(movabs_wechat_buffer, 0, sizeof(movabs_wechat_buffer));
     Elf64_Addr wechat_hook_point_addr = (Elf64_Addr)wechat_baseaddr + WECHAT_OFFSET + WECHAT_HOOK_BYTES;
-    movabs_wechat_buffer[0] = 0x48;  // REX.W prefix
-    movabs_wechat_buffer[1] = 0xb8;  // MOV imm64 to RAX
+    movabs_wechat_buffer[0] = 0x48;  // REX.W
+    movabs_wechat_buffer[1] = 0xb8;  // MOV RAX, imm64
     memcpy(&movabs_wechat_buffer[2], &wechat_hook_point_addr, 8);
     memcpy((unsigned char *)second_nop_cmd_addr + WECHAT_HOOK_BYTES, movabs_wechat_buffer, 10);
 
-    // Build: jmp *%rax
-    // Machine code: ff e0
-    unsigned char jmp_wechat_buffer[2];
-    jmp_wechat_buffer[0] = 0xff;
-    jmp_wechat_buffer[1] = 0xe0;
+    unsigned char jmp_wechat_buffer[2] = {0xff, 0xe0}; // jmp *%rax
     memcpy((unsigned char *)second_nop_cmd_addr + WECHAT_HOOK_BYTES + 10, jmp_wechat_buffer, 2);
 
     //---------------------------------------------------------------------
@@ -195,40 +182,29 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     // WECHAT_OFFSET. Any extra bytes beyond the 12-byte jump stub are
     // filled with NOP so we never execute a partially decoded instruction.
     //---------------------------------------------------------------------
-
-    // Build: movabs $first_nop_cmd_addr, %rax
-    unsigned char movabs_buffer[10];
-    memset(movabs_buffer, 0, sizeof(movabs_buffer));
-    movabs_buffer[0] = 0x48;  // REX.W prefix
-    movabs_buffer[1] = 0xb8;  // MOV imm64 to RAX
+    unsigned char movabs_buffer[10] = {0x48, 0xb8};
     memcpy(&movabs_buffer[2], &first_nop_cmd_addr, 8);
     memcpy((unsigned char *)wechat_baseaddr + WECHAT_OFFSET, movabs_buffer, 10);
 
-    // Build: jmp *%rax
-    unsigned char jmp_buffer[2];
-    jmp_buffer[0] = 0xff;
-    jmp_buffer[1] = 0xe0;
+    unsigned char jmp_buffer[2] = {0xff, 0xe0};
     memcpy((unsigned char *)wechat_baseaddr + WECHAT_OFFSET + 10, jmp_buffer, 2);
 
     // Pad any remaining bytes (if WECHAT_HOOK_BYTES > 12) with NOPs so that
     // the whole overwritten region is clean and we don't leave remnants of
     // a partially executed instruction.
     if (WECHAT_HOOK_BYTES > JMP_STUB_SIZE) {
-      memset((unsigned char *)wechat_baseaddr + WECHAT_OFFSET
-             + JMP_STUB_SIZE,
-             0x90,  // NOP
-             WECHAT_HOOK_BYTES - JMP_STUB_SIZE);
+      memset((unsigned char *)wechat_baseaddr + WECHAT_OFFSET + JMP_STUB_SIZE, 0x90, WECHAT_HOOK_BYTES - JMP_STUB_SIZE);
     }
 
     //---------------------------------------------------------------------
     // Step 6: Restore original memory protections
     //---------------------------------------------------------------------
-    if (mprotect((void *)(wechat_baseaddr), 0x1000000, PROT_READ | PROT_EXEC) < 0)
+    if (mprotect((void *)(wechat_baseaddr & ~0xFFF), 0x1000000, PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect wechat (RX) failed";
     }
 
-    if (mprotect((void *)(libx_baseaddr), 0x10000, PROT_READ | PROT_EXEC) < 0)
+    if (mprotect((void *)(libx_baseaddr & ~0xFFF), 0x10000, PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect libx (RX) failed";
     }
@@ -247,19 +223,9 @@ static inline bool is_valid_user_ptr(uint64_t addr) {
  * Try to safely read memory. Returns true if readable.
  */
 static inline bool safe_memread(const void *addr, void *buf, size_t len) {
-    // Use process_vm_readv so the kernel validates accessibility and copies for us.
-    // This avoids SIGSEGV from direct user-space dereferences.
-    struct iovec local_iov;
-    struct iovec remote_iov;
-
-    local_iov.iov_base = buf;
-    local_iov.iov_len  = len;
-
-    remote_iov.iov_base = const_cast<void *>(addr);
-    remote_iov.iov_len  = len;
-
-    ssize_t n = process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0);
-    return (n == (ssize_t)len);
+    struct iovec local_iov = {(void*)buf, len};
+    struct iovec remote_iov = {(void*)addr, len};
+    return (process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0) == (ssize_t)len);
 }
 
 template <typename T>
@@ -273,23 +239,12 @@ static inline bool safe_read_value(uint64_t addr, T *out) {
  */
 static inline void dump_reg_and_mem(const char *name, uint64_t val) {
   LOGGER_INFO << "  " << name << "  " << LogFormat::addr << val;
-
-  // Sanity check
-  if (!is_valid_user_ptr(val)) {
-    return;
-  }
+  if (!is_valid_user_ptr(val)) return;
   unsigned char buf[16];
-  if (!safe_memread((const void *)val, buf, sizeof(buf))) {
-    LOGGER_INFO << "    [ <inaccessible> ]";
-    return;
-  }
+  if (!safe_memread((const void *)val, buf, sizeof(buf))) return;
 
-  // NOTE: Use 'buf' here (NOT direct pointer dereference), otherwise we may SIGSEGV.
-  char hex_buf[50]; // Max: 16 * 3 = 48 plus a null terminator
-  int pos = 0;
-  for (int i = 0; i < 16; i++) {
-    pos += snprintf(&hex_buf[pos], sizeof(hex_buf) - pos, "%02x ", buf[i]);
-  }
+  char hex_buf[50] = {0}; // Max: 16 * 3 = 48 plus a null terminator
+  for (int i = 0; i < 16; i++) sprintf(hex_buf + strlen(hex_buf), "%02x ", buf[i]);
   LOGGER_INFO << "    [ " << hex_buf << "]";
 
   // Additional probing: if it looks like a string, print it
@@ -304,271 +259,118 @@ static inline void dump_reg_and_mem(const char *name, uint64_t val) {
 }
 
 /*
- * Dump a presumed message struct pointed to by base_addr.
- * Based on inferred offsets from asm analysis.
+ * Dump new message specific info from r14 (Message Object) and rbx (Source Buffer)
  */
-static inline void dump_message_struct(uint64_t base_addr) {
-  if (!is_valid_user_ptr(base_addr)) {
-    return;
+static inline void dump_message_struct(uint64_t r14, uint64_t rbx) {
+  if (!is_valid_user_ptr(r14) || !is_valid_user_ptr(rbx)) return;
+
+  LOGGER_INFO << "   --- New Message Handling Analysis ---";
+
+  // Sender ID / Channel (0x4 offset from r14)
+  uint64_t sender_id = 0;
+  if (safe_read_value(r14 + 0x4, &sender_id)) {
+    LOGGER_INFO << "   Sender ID (0x4): " << LogFormat::addr << sender_id;
   }
 
-  LOGGER_INFO << "   --- Message Struct at " << LogFormat::addr << base_addr << " ---";
-
-  // Content string (0x58: ptr, 0x60: len?, 0x68: null-term)
-  uint64_t content_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0x58, &content_ptr)) {
-    dump_reg_and_mem("Content (0x58)", content_ptr);
-  } else {
-    LOGGER_INFO << "  Content <inaccessible>";
-    return;
+  // 2. Metadata: Types and Timestamp
+  uint16_t t1, t2, t_low, t_high;
+  if (safe_read_value(r14 + 0x1b, &t1)) LOGGER_INFO << "   Type A (0x1b): " << t1;
+  if (safe_read_value(r14 + 0x27, &t2)) LOGGER_INFO << "   Type B (0x27): " << t2;
+  if (safe_read_value(r14 + 0x35, &t_low) && safe_read_value(r14 + 0x37, &t_high)) {
+    uint32_t timestamp = ((uint32_t)t_high << 16) | t_low;
+    LOGGER_INFO << "   Timestamp: " << timestamp;
   }
 
-  // Sender string (0x78: ptr, 0x80: len?, 0x88: null-term)
-  uint64_t sender_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0x78, &sender_ptr)) {
-    dump_reg_and_mem("Sender (0x78)", sender_ptr);
-  }
+  // Message Type (0x1b and 0x27)
+  uint16_t type1, type2;
+  if (safe_read_value(r14 + 0x1b, &type1)) LOGGER_INFO << "   Type A (r14+0x1b): " << type1;
+  if (safe_read_value(r14 + 0x27, &type2)) LOGGER_INFO << "   Type B (r14+0x27): " << type2;
 
-  // Chat/ID string (0x98: ptr, 0xa0: len?, 0xa8: null-term)
-  uint64_t chat_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0x98, &chat_ptr)) {
-    dump_reg_and_mem("Chat/ID (0x98)", chat_ptr);
-  }
-
-  // Type (0xb8: int32)
-  uint32_t type = 0;
-  if (safe_read_value<uint32_t>(base_addr + 0xb8, &type)) {
-    LOGGER_INFO << "  Type (0xb8): " << type;
-  }
-
-  // Attachments array/vector (0xc0: xmm/zeroed, but assume ptr + size)
-  uint64_t attach_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0xc0, &attach_ptr)) {
-    dump_reg_and_mem("Attachments (0xc0)", attach_ptr);
-  }
-
-  // Metadata ptr (0xd0)
-  uint64_t meta_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0xd0, &meta_ptr)) {
-    dump_reg_and_mem("Metadata (0xd0)", meta_ptr);
-  }
-
-  // Extended ptr (0xd8)
-  uint64_t ext_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0xd8, &ext_ptr)) {
-    dump_reg_and_mem("Extended (0xd8)", ext_ptr);
-  }
-
-  // Timestamp/Secondary ID (0xe0: int32)
-  uint32_t timestamp = 0;
-  if (safe_read_value<uint32_t>(base_addr + 0xe0, &timestamp)) {
-    LOGGER_INFO << "  Timestamp/ID (0xe0): " << timestamp;
-  }
-
-  // Status flag (0xe4: byte)
-  uint8_t status = 0;
-  if (safe_read_value<uint8_t>(base_addr + 0xe4, &status)) {
-    LOGGER_INFO << "  Status (0xe4): " << (int)status;
-  }
-
-  // Reply/Chain ptr (0xe8)
-  uint64_t reply_ptr = 0;
-  if (safe_read_value<uint64_t>(base_addr + 0xe8, &reply_ptr)) {
-    dump_reg_and_mem("Reply/Chain (0xe8)", reply_ptr);
+  // Body / Payload Logic from rbx
+  uint8_t buf_flag = 0;
+  if (safe_read_value(rbx + 0x60, &buf_flag)) {
+    bool is_large = (buf_flag & 0x1);
+    LOGGER_INFO << "   Buffer Flag (rbx+0x60): " << (int)buf_flag << (is_large ? " (LARGE)" : " (SMALL)");
+    
+    if (is_large) {
+      uint64_t l_ptr, l_len;
+      safe_read_value(rbx + 0x70, &l_ptr);
+      safe_read_value(rbx + 0x68, &l_len);
+      LOGGER_INFO << "   Large Payload: Ptr=" << LogFormat::addr << l_ptr << " Len=" << l_len;
+      dump_reg_and_mem("Body Preview", l_ptr);
+    } else {
+      uint8_t s_len;
+      safe_read_value(rbx + 0x61, &s_len);
+      LOGGER_INFO << "   Small Payload Len: " << (int)s_len;
+      dump_reg_and_mem("Body Preview", rbx + 0x61);
+    }
   }
 }
-
-/*
- * Dump the current stack frame [rsp .. rbp) as hex.
- * This approximates "all wechat local variables" at the hook point.
- */
-static inline void dump_stack_frame(struct user_regs_struct *regs) {
-  // dumping [regs->rsp .. regs->rbp) to give the whole wechat stack frame
-  uint64_t rsp = regs->rsp;
-  uint64_t rbp = regs->rbp;
-
-  // Basic sanity
-  if (!is_valid_user_ptr(rsp) || !is_valid_user_ptr(rbp) || rbp <= rsp) {
-    return;
-  }
-
-  uint64_t frame_size = rbp - rsp;
-  uint64_t slots = frame_size / 8;
-
-  LOGGER_INFO << "   --- Stack Frame (WeChat locals) ---";
-  LOGGER_INFO << "   rsp=" << LogFormat::addr << rsp
-              << " rbp=" << LogFormat::addr << rbp
-              << " size=" << frame_size
-              << " bytes (" << slots << " qwords)";
-
-  // Don't spam too much: cap visible dump (e.g. 0x400 bytes)
-  size_t max_bytes = (frame_size > 0x400) ? 0x400 : (size_t)frame_size;
-
-  for (size_t off = 0; off < max_bytes; off += 16) {
-    uint64_t addr = rsp + off;
-    if (!is_valid_user_ptr(addr)) {
-      break;
-    }
-
-    // NOTE: do not directly dereference (unsigned char*)addr; read safely instead.
-    unsigned char line[16];
-    size_t want = (max_bytes - off >= 16) ? 16 : (max_bytes - off);
-    if (!safe_memread((const void *)addr, line, want)) {
-      LOGGER_INFO << "     [rsp+" << LogFormat::addr << off << "] <inaccessible>";
-      break;
-    }
-
-    char hex_buf[16 * 3 + 1];
-    int pos = 0;
-    for (size_t i = 0; i < want; ++i) {
-      pos += snprintf(&hex_buf[pos], sizeof(hex_buf) - pos, "%02x ", line[i]);
-    }
-    hex_buf[pos] = 0;
-
-    // Show offset from rsp so you can correlate slots
-    LOGGER_INFO << "     [rsp+" << LogFormat::addr << off << "] " << hex_buf;
-  }
-}
-
 
 //=============================================================================
 // HOOK CORE - Processes captured register state
 //=============================================================================
 static void wechat_hook_core(struct user_regs_struct *regs)
 {
-  // if (regs->r8 > 0x5016f3e7d290 && regs->r8 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r8  " << LogFormat::addr << regs->r8 << "  " << (char *)regs->r8;
-  // }
-  // if (regs->r9 > 0x5016f3e7d290 && regs->r9 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r9  " << LogFormat::addr << regs->r9 << "  " << (char *)regs->r9;
-  // }
-  // if (regs->r10 > 0x5016f3e7d290 && regs->r10 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r10  " << LogFormat::addr << regs->r10 << "  " << (char *)regs->r10;
-  // }
-  // if (regs->r11 > 0x5016f3e7d290 && regs->r11 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r11  " << LogFormat::addr << regs->r11 << "  " << (char *)regs->r11;
-  // }
-  // if (regs->r12 > 0x5016f3e7d290 && regs->r12 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r12  " << LogFormat::addr << regs->r12 << "  " << (char *)regs->r12;
-  // }
-  // if (regs->r13 > 0x5016f3e7d290 && regs->r13 < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " r13  " << LogFormat::addr << regs->r13 << "  " << (char *)regs->r13;
-  // }
-  // if (regs->rsi > 0x5016f3e7d290 && regs->rsi < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " rsi  " << LogFormat::addr << regs->rsi << "  " << (char *)regs->rsi;
-  // }
   LOGGER_INFO << "Hook core reached.";
-  if (1) { // (regs->rdi > 0x5016f3e7d290 && regs->rdi < 0x7fffffffffff) {
-    // if ( *((char *)regs->rdi) == '\0' ) return;
+  
+  // Dump Primary Message Objects
+  dump_reg_and_mem("r14 (MsgObj)", regs->r14);
+  dump_reg_and_mem("rbx (SrcBuf)", regs->rbx);
+  
+  // Dump structural analysis
+  dump_message_struct(regs->r14, regs->rbx);
 
-    // LOGGER_INFO << (char *)regs->rdi;
+  // General debug dump of other registers
+  dump_reg_and_mem("rax", regs->rax);
+  dump_reg_and_mem("rcx", regs->rcx);
+  dump_reg_and_mem("rdx", regs->rdx);
+  dump_reg_and_mem("rsi", regs->rsi);
+  dump_reg_and_mem("rdi", regs->rdi);
+  // dump_reg_and_mem("rbp", regs->rbp);
+  // dump_reg_and_mem("rsp", regs->rsp);
 
-    // dump saved registers' values and optionally pointed data
-    dump_reg_and_mem("rbx", regs->rbx);
-    dump_reg_and_mem("rcx", regs->rcx);
-    dump_reg_and_mem("rdx", regs->rdx);
-    dump_reg_and_mem("rsi", regs->rsi);
-    dump_reg_and_mem("rdi", regs->rdi);
-    dump_reg_and_mem("r8",  regs->r8);
-    dump_reg_and_mem("r9",  regs->r9);
-    dump_reg_and_mem("r10", regs->r10);
-    dump_reg_and_mem("r11", regs->r11);
-    dump_reg_and_mem("r12", regs->r12);
-    dump_reg_and_mem("r13", regs->r13);
-    dump_reg_and_mem("r15", regs->r15);
+  dump_reg_and_mem("r8",  regs->r8);
+  dump_reg_and_mem("r9",  regs->r9);
+  dump_reg_and_mem("r10", regs->r10);
+  dump_reg_and_mem("r11", regs->r11);
+  dump_reg_and_mem("r12", regs->r12);
+  dump_reg_and_mem("r13", regs->r13);
+  dump_reg_and_mem("r15", regs->r15);
 
-    dump_reg_and_mem("rbp", regs->rbp);
-    dump_reg_and_mem("r14 (org rbp)", regs->r14);
-    dump_reg_and_mem("rsp", regs->rsp);
-
-    // dump the entire wechat stack frame (locals, saved regs, etc.)
-    dump_stack_frame(regs); // OK, but almost all are heap pointers
-
-    // Dump inferred message struct (using r14 as base pointer)
-    dump_message_struct(regs->r14);
-
-    // Also try rsp as alternative struct base (if applicable)
-    dump_message_struct(regs->rsp);
-
-  }
-  // if (regs->rsp > 0x5016f3e7d290 && regs->rsp < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " rsp  " << LogFormat::addr << regs->rsp << "  " << (char *)regs->rsp;
-  // }
-  // if (regs->rbp > 0x5016f3e7d290 && regs->rbp < 0x7fffffffffff)
-  // {
-  //     LOGGER_INFO << " rbp  " << LogFormat::addr << regs->rbp << "  " << (char *)regs->rbp;
-  // }
+  // dump the entire wechat stack frame (locals, saved regs, etc.)
+  //dump_stack_frame(regs); // OK, but almost all are heap pointers
 }
 
 //=============================================================================
 // HOOK RUN - Captures and restores register state around hook core
 //=============================================================================
-static void wechat_hook_run()
+extern "C" void wechat_hook_run(uint64_t* stack_ptr)
 {
   struct user_regs_struct regs = {0};
 
-  // Capture current register state
-  // Note: r14/r15 slots receive values saved there by wechat_hook()
-  //       which are rbp and rdi respectively (for hook analysis)
-  asm volatile (
-    "mov %%rbx, %0\n"
-    "mov %%rcx, %1\n"
-    "mov %%rdx, %2\n"
-    "mov %%rsi, %3\n"
-    "mov %%r15, %4\n"   // r15 contains rdi (saved in wechat_hook)
-    "mov %%r14, %5\n"   // r14 contains rbp (saved in wechat_hook)
-    "mov %%rsp, %6\n"
-    "mov %%r8, %7\n"
-    "mov %%r9, %8\n"
-    "mov %%r10, %9\n"
-    "mov %%r11, %10\n"
-    "mov %%r12, %11\n"
-    "mov %%r13, %12\n"
-    "mov %%r14, %13\n"
-    "mov %%r15, %14\n"
-    : "=m"(regs.rbx), "=m"(regs.rcx), "=m"(regs.rdx),
-      "=m"(regs.rsi), "=m"(regs.rdi), "=m"(regs.rbp), "=m"(regs.rsp),
-      "=m"(regs.r8), "=m"(regs.r9), "=m"(regs.r10), "=m"(regs.r11),
-      "=m"(regs.r12), "=m"(regs.r13), "=m"(regs.r14), "=m"(regs.r15)
-    :
-    : "memory"
-    );
+  // Extract saved registers from the stack layout defined in wechat_hook()
+  // Layout (top-down): r15, r14, r13, r12, r11, r10, r9, r8, rbp, DummyRSP, rdi, rsi, rdx, rcx, rbx, rax, flags
+  regs.r15 = stack_ptr[0];
+  regs.r14 = stack_ptr[1];
+  regs.r13 = stack_ptr[2];
+  regs.r12 = stack_ptr[3];
+  regs.r11 = stack_ptr[4];
+  regs.r10 = stack_ptr[5];
+  regs.r9  = stack_ptr[6];
+  regs.r8  = stack_ptr[7];
+  regs.rbp = stack_ptr[8];
+  // stack_ptr[9] is the dummy RSP used for alignment
+  regs.rdi = stack_ptr[10];
+  regs.rsi = stack_ptr[11];
+  regs.rdx = stack_ptr[12];
+  regs.rcx = stack_ptr[13];
+  regs.rbx = stack_ptr[14];
+  regs.rax = stack_ptr[15];
+  regs.eflags = stack_ptr[16];
 
   // Call the hook core with captured registers
   wechat_hook_core(&regs);
-
-  // Restore register state (except r14/r15 which are handled by wechat_hook)
-  asm volatile (
-    "mov %0, %%rbx\n"
-    "mov %1, %%rcx\n"
-    "mov %2, %%rdx\n"
-    "mov %3, %%rsi\n"
-    "mov %4, %%rdi\n"
-    "mov %5, %%r8\n"
-    "mov %6, %%r9\n"
-    "mov %7, %%r10\n"
-    "mov %8, %%r11\n"
-    "mov %9, %%r12\n"
-    "mov %10, %%r13\n"
-    "mov %11, %%r14\n"
-    "mov %12, %%r15\n"
-    :
-    : "m"(regs.rbx), "m"(regs.rcx), "m"(regs.rdx),
-      "m"(regs.rsi), "m"(regs.rdi), "m"(regs.r8),
-      "m"(regs.r9), "m"(regs.r10), "m"(regs.r11),
-      "m"(regs.r12), "m"(regs.r13), "m"(regs.r14), "m"(regs.r15)
-    : "memory", "cc",
-      "rax","rbx","rcx","rdx","rsi","rdi",
-      "r8","r9","r10","r11","r12","r13","r14","r15"
-    );
 }
 
 //=============================================================================
@@ -576,57 +378,38 @@ static void wechat_hook_run()
 //=============================================================================
 void wechat_hook()
 {
-  // first_nop_cmd_addr
-  //-------------------------------------------------------------------------
-  // FIRST NOP SLED (16 bytes) - Hook entry point
-  // WeChat's patched code jumps here (to first_nop_cmd_addr)
-  //-------------------------------------------------------------------------
-  asm("nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      //---------------------------------------------------------------------
-      // CRITICAL: Save r14 and r15 before modifying them!
-      // At hook point 0x71df9f:
-      //   - r14 contains original rdx (saved at 71df8b: mov %rdx,%r14)
-      //   - r15 contains original rsi (saved at 71df8e: mov %rsi,%r15)
-      // The displaced instruction "mov (%r14),%eax" needs r14 intact!
-      //---------------------------------------------------------------------
-      "push %r14;\n"
-      "push %r15;\n"
-      // Prepare values for hook_core analysis
-      // rbp -> r14 (will be read as regs.rbp in hook_core)
-      // rdi -> r15 (will be read as regs.rdi in hook_core)
-      "mov %rbp,%r14;\n"
-      "mov %rdi,%r15;\n"
-      "pushfq;\n"        // save flags from cmp %r12,%rdi
-      "sub $8, %rsp;\n"  // keep stack 16-byte aligned for call (if desired)
-    );
+  asm (
+      ".align 16\n"
+      // first_nop_cmd_addr
+      //-------------------------------------------------------------------------
+      // FIRST NOP SLED (16 bytes) - Hook entry point
+      // WeChat's patched code jumps here (to first_nop_cmd_addr)
+      //-------------------------------------------------------------------------
+      "nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;\n"
+
+      "pushfq;\n"
+      // Save all GPRs. Note: We push one extra register (rbp twice) 
+      // to ensure the stack is 16-byte aligned before calling wechat_hook_run.
+      "push %rax; push %rbx; push %rcx; push %rdx;\n"
+      "push %rsi; push %rdi; push %rbp; push %rbp;\n" 
+      "push %r8;  push %r9;  push %r10; push %r11;\n"
+      "push %r12; push %r13; push %r14; push %r15;\n"
+
+      // Execute hook logic
+      //"mov %rsp, %rdi;\n"
+      //"call wechat_hook_run;\n"
+  );
 
   // Execute hook logic
   wechat_hook_run();
 
-  asm("add $8, %rsp;\n"  // undo alignment adjustment (if used)
-      "popfq;\n"         // restore flags before executing relocated je/call/cmpb
-      //-------------------------------------------------------------------------
-      // Restore r14/r15 to their original values before trampoline executes
-      // This is essential because the displaced instruction "mov (%r14),%eax"
-      // must read from the correct memory location
-      //-------------------------------------------------------------------------
-      "pop %r15;\n"
-      "pop %r14;\n"
+  asm (
+      "pop %r15;  pop %r14;  pop %r13;  pop %r12;\n"
+      "pop %r11;  pop %r10;  pop %r9;   pop %r8;\n"
+      "pop %rbp;  pop %rbp;  pop %rdi;  pop %rsi;\n"
+      "pop %rdx;  pop %rcx;  pop %rbx;  pop %rax;\n"
+      "popfq;\n"
+      ".align 16\n"
 
       // second_nop_cmd_addr
       //---------------------------------------------------------------------
@@ -636,36 +419,9 @@ void wechat_hook()
       //   [15-24] : movabs $return_addr, %rax
       //   [25-26] : jmp *%rax
       //---------------------------------------------------------------------
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
-      "nop;\n"
+      ".align 16\n"
+      "nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;\n"
+      "nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;nop;\n"
     );
 }
 
