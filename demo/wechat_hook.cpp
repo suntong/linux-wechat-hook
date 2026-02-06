@@ -262,7 +262,7 @@ static inline void dump_reg_and_mem(const char *name, uint64_t val) {
  * Dump new message specific info from r14 (Message Object) and rbx (Source Buffer)
  */
 static inline void dump_message_info(struct user_regs_struct *regs) {
-  uint64_t msg_base = regs->r14;
+  uint64_t msg_base = regs->r12; // for regs->r14;
   uint64_t src_base = regs->rbx;
   uint64_t stack_base = regs->rsp;
 
@@ -396,11 +396,11 @@ static void wechat_hook_core(struct user_regs_struct *regs)
   dump_reg_and_mem("r11", regs->r11);
   dump_reg_and_mem("r12", regs->r12);
   dump_reg_and_mem("r13", regs->r13);
-  //dump_reg_and_mem("r14", regs->r14);
+  dump_reg_and_mem("r14 (rbp)", regs->r14);
   dump_reg_and_mem("r15", regs->r15);
-  
+
   // Dump Primary Message Objects
-  dump_reg_and_mem("r14 (MsgObj)", regs->r14);
+  dump_reg_and_mem("r14 (MsgObj)", regs->r12);
   dump_reg_and_mem("rbx (SrcBuf)", regs->rbx);
   // Dump structural analysis
   dump_message_info(regs);
@@ -499,20 +499,21 @@ void wechat_hook()
       "nop;\n"
       "nop;\n"
       //---------------------------------------------------------------------
-      // CRITICAL: Save r14 and r15 before modifying them!
-      // At hook point 0x71df9f:
-      //   - r14 contains original rdx (saved at 71df8b: mov %rdx,%r14)
-      //   - r15 contains original rsi (saved at 71df8e: mov %rsi,%r15)
+      // CRITICAL: Save r14 and r15 before modifying them, as
       // The displaced instruction "mov (%r14),%eax" needs r14 intact!
       //---------------------------------------------------------------------
+      "push %r12;\n"
+      "push %r13;\n"
       "push %r14;\n"
       "push %r15;\n"
       // Prepare values for hook_core analysis
+      // r14 -> r12 (which will be read as regs.14 in hook_core)
       // rbp -> r14 (will be read as regs.rbp in hook_core)
       // rdi -> r15 (will be read as regs.rdi in hook_core)
+      "mov %r14,%r12;\n"
       "mov %rbp,%r14;\n"
       "mov %rdi,%r15;\n"
-      "pushfq;\n"        // save flags from cmp %r12,%rdi
+      "pushfq;\n"        // save flags, 8 bytes
       "sub $8, %rsp;\n"  // keep stack 16-byte aligned for call (if desired)
     );
 
@@ -528,6 +529,8 @@ void wechat_hook()
       //-------------------------------------------------------------------------
       "pop %r15;\n"
       "pop %r14;\n"
+      "pop %r13;\n"
+      "pop %r12;\n"
 
       // second_nop_cmd_addr
       //---------------------------------------------------------------------
