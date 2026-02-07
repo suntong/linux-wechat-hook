@@ -7,7 +7,25 @@
 #include "target/targetopt.h"
 #include "log/log.h"
 
-#define WECHAT_OFFSET 0x9b0a7a
+//=============================================================================
+// HOOK CONFIGURATION
+//=============================================================================
+#define WECHAT_OFFSET 0x5caeceb
+
+// movabs rax, imm64 (10 bytes) + jmp rax (2 bytes) = 12 bytes
+#define JMP_STUB_SIZE 12
+
+// Hook offset into WeChat binary - target instruction address (relative to base)
+// Target location analysis for current version:
+//    b202ceb: 85 ed                test   %ebp,%ebp        ; 2 bytes
+//    b202ced: 0f 9f c3             setg   %bl              ; 3 bytes
+//    b202cf0: 48 8d 7c 24 10       lea    0x10(%rsp),%rdi  ; 5 bytes
+//    b202cf5: e8 e6 f7 ff ff       call   55555b2024e0     ; 5 bytes
+// Total: 15 bytes of instructions to relocate
+// Size of original instructions to relocate to trampoline
+// Must be >= 12 (hook size) and end on instruction boundary
+// We must relocate this bytes to preserve complete instructions
+#define WECHAT_HOOK_BYTES 15
 
 void __attribute__((constructor)) wechat_hook_init(void) {
   /*
@@ -85,18 +103,20 @@ void __attribute__((constructor)) wechat_hook_init(void) {
       LOGGER_INFO << "mprotect libx (RWX) failed";
     }
         
-    // --- FIXED TRAMPOLINE: relocate je/call/cmpb correctly ---
+    // --- FIXED TRAMPOLINE: relocate test/setg/lea/call correctly ---
     //
     // Original at WECHAT_OFFSET:
-    //   9b0a7a: 74 05                   je     9b0a81
-    //   9b0a7c: e8 3f e1 a4 ff          call   3febc0 <_ZdlPv@plt>
-    //   9b0a81: 80 7c 24 10 00          cmpb   $0x0,0x10(%rsp)
+    //   5caeceb: 85 ed                   test   %ebp,%ebp
+    //   5caeced: 0f 9f c3                setg   %bl
+    //   5caecf0: 48 8d 7c 24 10          lea    0x10(%rsp),%rdi
+    //   5caecf5: e8 e6 f7 ff ff          call   <target>
     //
     // We build at second_nop_cmd_addr:
-    //   jz  +0x0c                      ; skip movabs+call if ZF=1
+    //   test  %ebp,%ebp                ; position-independent, copied directly
+    //   setg  %bl                      ; position-independent, copied directly
+    //   lea   0x10(%rsp),%rdi          ; position-independent, copied directly
     //   movabs rax, call_target
     //   call  rax
-    //   cmpb  $0x0,0x10(%rsp)
     //   movabs rax, resume
     //   jmp   rax
     //
@@ -106,18 +126,18 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     unsigned char *orig = (unsigned char *)wechat_baseaddr + WECHAT_OFFSET;
     unsigned char *tramp = (unsigned char *)second_nop_cmd_addr;
 
-    unsigned char tramp_inst[32];
+    unsigned char tramp_inst[64];
     memset(tramp_inst, 0x90, sizeof(tramp_inst));
     int t_idx = 0;
 
-    // 1) JZ +0x0c  (skip over movabs+call)
-    tramp_inst[t_idx++] = 0x74;  // JZ rel8
-    tramp_inst[t_idx++] = 0x0c;  // +12 bytes
+    // 1) test/setg/lea (10 bytes total, position-independent) - copy in one shot
+    memcpy(&tramp_inst[t_idx], orig, 10);
+    t_idx += 10;
 
     // 2) Compute absolute call_target from original rel32
     int orig_disp = 0;
-    memcpy(&orig_disp, orig + 3, 4);  // original disp32 at orig+3
-    Elf64_Addr orig_call_after = (Elf64_Addr)(orig + 2 + 5);
+    memcpy(&orig_disp, orig + 11, 4);  // original disp32 at orig+11
+    Elf64_Addr orig_call_after = (Elf64_Addr)(orig + WECHAT_HOOK_BYTES);
     Elf64_Addr call_target = orig_call_after + (int64_t)orig_disp;
 
     // 3) movabs rax, call_target
@@ -130,10 +150,6 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     tramp_inst[t_idx++] = 0xff;
     tramp_inst[t_idx++] = 0xd0;
 
-    // 5) cmpb $0x0,0x10(%rsp)  (copy from orig+7, position-independent)
-    memcpy(&tramp_inst[t_idx], orig + 7, 5);
-    t_idx += 5;
-
     // Write relocated instructions to second_nop_cmd_addr
     memcpy(tramp, tramp_inst, t_idx);
 
@@ -141,7 +157,7 @@ void __attribute__((constructor)) wechat_hook_init(void) {
 
     unsigned char movabs_wechat_buffer[10];
     memset(movabs_wechat_buffer, 0, sizeof(movabs_wechat_buffer));
-    Elf64_Addr wechat_hook_point_addr = (Elf64_Addr)wechat_baseaddr + WECHAT_OFFSET + 12;
+    Elf64_Addr wechat_hook_point_addr = (Elf64_Addr)wechat_baseaddr + WECHAT_OFFSET + WECHAT_HOOK_BYTES;
     movabs_wechat_buffer[0] = 0x48;
     movabs_wechat_buffer[1] = 0xb8;
     memcpy(&movabs_wechat_buffer[2], &wechat_hook_point_addr, 8);
@@ -165,6 +181,13 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     jmp_buffer[0] = 0xff;
     jmp_buffer[1] = 0xe0;
     memcpy((unsigned char *)wechat_baseaddr + WECHAT_OFFSET + 10, jmp_buffer, 2);
+
+    // Pad any remaining bytes (if WECHAT_HOOK_BYTES > 12) with NOPs so that
+    // the whole overwritten region is clean and we don't leave remnants of
+    // a partially executed instruction.
+    if (WECHAT_HOOK_BYTES > JMP_STUB_SIZE) {
+      memset((unsigned char *)wechat_baseaddr + WECHAT_OFFSET + JMP_STUB_SIZE, 0x90, WECHAT_HOOK_BYTES - JMP_STUB_SIZE);
+    }
 
     if (mprotect((void *)(wechat_baseaddr), 0x1000000, PROT_READ | PROT_EXEC) < 0)
     {
@@ -353,6 +376,16 @@ void wechat_hook()
       "nop;\n"
       "nop;\n"
       "nop;\n"
+
+      "push %r12;\n"
+      "push %r13;\n"
+      "push %r14;\n"
+      "push %r15;\n"
+      // Prepare values for hook_core analysis
+      // r14 -> r12 (which will be read as regs.14 in hook_core)
+      // rbp -> r14 (will be read as regs.rbp in hook_core)
+      // rdi -> r15 (will be read as regs.rdi in hook_core)
+      "mov %r14,%r12;\n"
       "mov %rbp,%r14;\n"
       "mov %rdi,%r15;\n"
       "pushfq;\n"        // save flags from cmp %r12,%rdi
@@ -364,6 +397,30 @@ void wechat_hook()
   asm("add $8, %rsp;\n"  // undo alignment adjustment (if used)
       // second_nop_cmd_addr
       "popfq;\n"         // restore flags before executing relocated je/call/cmpb
+      //-------------------------------------------------------------------------
+      // Restore r14/r15 to their original values before trampoline executes
+      // This is essential because the displaced instruction "mov (%r14),%eax"
+      // must read from the correct memory location
+      //-------------------------------------------------------------------------
+      "pop %r15;\n"
+      "pop %r14;\n"
+      "pop %r13;\n"
+      "pop %r12;\n"
+
+      // second_nop_cmd_addr
+      //---------------------------------------------------------------------
+      // SECOND NOP SLED (30 bytes) - Trampoline location
+      // At runtime, this gets patched with:
+      //   [0-14]  : Original instructions (15 bytes)
+      //   [15-24] : movabs $return_addr, %rax
+      //   [25-26] : jmp *%rax
+      //---------------------------------------------------------------------
+      "nop;\n"
+      "nop;\n"
+      "nop;\n"
+      "nop;\n"
+      "nop;\n"
+      "nop;\n"
       "nop;\n"
       "nop;\n"
       "nop;\n"
