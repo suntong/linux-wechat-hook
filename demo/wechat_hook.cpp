@@ -27,6 +27,32 @@
 // We must relocate this bytes to preserve complete instructions
 #define WECHAT_HOOK_BYTES 15
 
+/*
+ * Validate pointer is in user space range
+ */
+static inline bool is_valid_user_ptr(uint64_t addr) {
+  return (addr >= 0x10000 && addr < 0x7fffffffffff);
+}
+
+/*
+ * Dump a register value and, if it looks like a user pointer,
+ * the first 16 bytes at that address in hex.
+ */
+static inline void dump_reg_and_mem(const char *name, uint64_t val) {
+  LOGGER_INFO << "  " << name << "  " << LogFormat::addr << val;
+  if (!is_valid_user_ptr(val)) {
+    return;
+  }
+
+  unsigned char *ptr = (unsigned char *)val;
+  char hex_buf[50]; // Max: 16 * 3 = 48 plus a null terminator
+  int pos = 0;
+  for (int i = 0; i < 16; i++) {
+    pos += snprintf(&hex_buf[pos], sizeof(hex_buf) - pos, "%02x ", ptr[i]);
+  }
+  LOGGER_INFO << "    [ " << hex_buf << "]";
+}
+
 void __attribute__((constructor)) wechat_hook_init(void) {
   /*
 
@@ -71,6 +97,11 @@ void __attribute__((constructor)) wechat_hook_init(void) {
       } 
     }
 
+    LOGGER_INFO << "Step 1: Find base addresses done";
+
+    // show the bytes at hook target before patching
+    dump_reg_and_mem("Target", (uint64_t)wechat_baseaddr + WECHAT_OFFSET);
+
     unsigned char buffer[16] = {0x90};
     memset(buffer, 0x90, sizeof(buffer));
 
@@ -93,7 +124,12 @@ void __attribute__((constructor)) wechat_hook_init(void) {
       }
     }
 
-    if (mprotect((void *)(wechat_baseaddr), 0x1000000, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
+    LOGGER_INFO << "Step 2: Find NOP sleds done";
+
+    uintptr_t wechat_hook_page = (wechat_baseaddr + WECHAT_OFFSET) & ~0xFFFUL;
+    size_t wechat_hook_page_size = ((wechat_baseaddr + WECHAT_OFFSET + WECHAT_HOOK_BYTES) - wechat_hook_page + 0xFFF) & ~0xFFF;
+
+    if (mprotect((void *)wechat_hook_page, wechat_hook_page_size, PROT_WRITE | PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect wechat (RWX) failed";
     }
@@ -102,6 +138,8 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     {
       LOGGER_INFO << "mprotect libx (RWX) failed";
     }
+
+    LOGGER_INFO << "Step 3: mprotect RWX done";
         
     // --- FIXED TRAMPOLINE: relocate test/setg/lea/call correctly ---
     //
@@ -169,6 +207,8 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     jmp_wechat_buffer[1] = 0xe0;
     memcpy((unsigned char *)second_nop_cmd_addr + t_idx + 10, jmp_wechat_buffer, 2);
 
+    LOGGER_INFO << "Step 4: Build trampoline done";
+
     // --- HOOK INSTALLATION ---
     unsigned char movabs_buffer[10];
     memset(movabs_buffer, 0, sizeof(movabs_buffer));
@@ -189,7 +229,9 @@ void __attribute__((constructor)) wechat_hook_init(void) {
       memset((unsigned char *)wechat_baseaddr + WECHAT_OFFSET + JMP_STUB_SIZE, 0x90, WECHAT_HOOK_BYTES - JMP_STUB_SIZE);
     }
 
-    if (mprotect((void *)(wechat_baseaddr), 0x1000000, PROT_READ | PROT_EXEC) < 0)
+    LOGGER_INFO << "Step 5: Hook installation done";
+
+    if (mprotect((void *)wechat_hook_page, wechat_hook_page_size, PROT_READ | PROT_EXEC) < 0)
     {
       LOGGER_INFO << "mprotect wechat (RX) failed";
     }
@@ -198,34 +240,11 @@ void __attribute__((constructor)) wechat_hook_init(void) {
     {
       LOGGER_INFO << "mprotect libx (RX) failed";
     }
-  }
-}
 
-
-/*
- * Validate pointer is in user space range
- */
-static inline bool is_valid_user_ptr(uint64_t addr) {
-  return (addr >= 0x10000 && addr < 0x7fffffffffff);
-}
-
-/*
- * Dump a register value and, if it looks like a user pointer,
- * the first 16 bytes at that address in hex.
- */
-static inline void dump_reg_and_mem(const char *name, uint64_t val) {
-  LOGGER_INFO << "  " << name << "  " << LogFormat::addr << val;
-  if (!is_valid_user_ptr(val)) {
-    return;
+    LOGGER_INFO << "Step 6: mprotect RX done";
   }
 
-  unsigned char *ptr = (unsigned char *)val;
-  char hex_buf[50]; // Max: 16 * 3 = 48 plus a null terminator
-  int pos = 0;
-  for (int i = 0; i < 16; i++) {
-    pos += snprintf(&hex_buf[pos], sizeof(hex_buf) - pos, "%02x ", ptr[i]);
-  }
-  LOGGER_INFO << "    [ " << hex_buf << "]";
+  LOGGER_INFO << "wechat_hook_init success\n";
 }
 
 
